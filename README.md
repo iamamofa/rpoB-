@@ -13,7 +13,7 @@ These mutations are increasingly reported in clinical isolates and are associate
 
 The study integrates:
 
-- Structural biology (RNAP modeling and mutation mapping)
+- Structural biology (RNAP modelling and mutation mapping)
 - Molecular docking (rifampicin binding analysis)
 - Phenotypic drug susceptibility testing (MIC analysis)
 - Functional interpretation for TB diagnostics and surveillance
