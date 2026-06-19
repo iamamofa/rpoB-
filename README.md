@@ -1,4 +1,4 @@
-# *rpoB* Structural and Functional Characterization of rpoB (RNA Polymerase β-Subunit) Mutations I491F and V170F in *Mycobacterium tuberculosis*
+# *rpoB* Structural and Functional Characterization of *rpoB* (RNA Polymerase β-Subunit) Mutations I491F and V170F in *Mycobacterium tuberculosis*
 
 ---
 
