@@ -60,3 +60,6 @@ To characterize the structural and functional impact of rpoB mutations I491F and
    - Provide recommendations for improved TB resistance surveillance
 
 ---
+The full manuscript is accessible in the bioRxiv/medRxiv [LINK] open-access preprint servers for the life sciences and health sciences.
+
+---
