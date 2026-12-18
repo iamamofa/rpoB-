@@ -1,125 +1,178 @@
 #!/usr/bin/env python3
-"""Summarize sample-level rifampicin MIC values and make a distribution plot."""
+"""Analyse rifampicin MIC distributions across rpoB genotype groups.
+
+    python Scripts/Phenotypic/analyze_mic.py \
+        --input data/example/rifampicin_mic.csv --outdir results/phenotype
+
+Writes mic_summary.csv (per-group descriptives) and mic_stats.json (omnibus
+Kruskal-Wallis plus Dunn's post-hoc comparisons).  Figure 2 is drawn from
+those files by Scripts/Figures/fig02_mic_distribution.py.
+
+Statistical choices
+-------------------
+MIC values come from doubling dilutions: they are ordinal, heavily tied and
+bounded by the tested panel.  The omnibus test is therefore Kruskal-Wallis
+with tie correction, and the post-hoc test is Dunn's, which decomposes the
+same pooled ranking.  Running pairwise Mann-Whitney tests instead would
+re-rank within each pair and would not follow from the omnibus result.
+
+p-values are adjusted for multiple comparisons (Holm by default).  The
+unadjusted values are reported alongside so a reader can see both.
+
+Group sample sizes are always derived from the data.  The manuscript contains
+a discrepancy for the wild-type group (Figure 9 reports n=20, Table 6 reports
+n=3); nothing here hard-codes either value, so whichever file you supply is
+what gets reported.
+"""
+
+from __future__ import annotations
 
 import argparse
-import csv
+import json
 from pathlib import Path
 import statistics
 import sys
 
-GROUP_ORDER = ("WT", "I491F", "V170F")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from rpoblib.config import load_config  # noqa: E402
+from rpoblib.stats import dunn_test, format_p, kruskal_wallis  # noqa: E402
+from rpoblib.tables import ValidationError, read_mic, write_rows  # noqa: E402
 
 
-def read_measurements(path):
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        required = {"sample_id", "group", "mic_ug_ml"}
-        if not reader.fieldnames or not required <= set(reader.fieldnames):
-            raise ValueError(
-                "Input CSV must contain sample_id, group, and mic_ug_ml columns"
-            )
-        rows = []
-        seen = set()
-        for row_number, row in enumerate(reader, start=2):
-            sample_id = (row.get("sample_id") or "").strip()
-            group = (row.get("group") or "").strip()
-            raw_mic = (row.get("mic_ug_ml") or "").strip()
-            if not sample_id or sample_id in seen:
-                raise ValueError(f"Missing or duplicate sample_id on CSV row {row_number}")
-            if group not in GROUP_ORDER:
-                raise ValueError(
-                    f"Unsupported group {group!r} on CSV row {row_number}; "
-                    f"expected {', '.join(GROUP_ORDER)}"
-                )
-            try:
-                mic = float(raw_mic)
-            except ValueError as error:
-                raise ValueError(
-                    f"MIC on CSV row {row_number} must be an uncensored numeric value; "
-                    "resolve values such as <=0.25 before analysis"
-                ) from error
-            if not mic > 0:
-                raise ValueError(f"MIC must be positive on CSV row {row_number}")
-            seen.add(sample_id)
-            rows.append((sample_id, group, mic))
-    if not rows:
-        raise ValueError("Input CSV contains no MIC measurements")
-    return rows
+def quantile(values: list[float], q: float) -> float:
+    """Linear-interpolation quantile; avoids a SciPy dependency."""
+    if not values:
+        return float("nan")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    position = q * (len(ordered) - 1)
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    weight = position - low
+    return ordered[low] * (1 - weight) + ordered[high] * weight
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="Sample-level MIC CSV")
-    parser.add_argument("--outdir", type=Path, required=True, help="Output directory")
-    parser.add_argument(
-        "--critical-concentration",
-        type=float,
-        default=1.0,
-        help="Reference line in micrograms/mL (default: 1.0)",
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--input", type=Path, required=True, help="Sample-level MIC CSV")
+    parser.add_argument("--outdir", type=Path, required=True)
+    parser.add_argument("--critical-concentration", type=float, default=None,
+                        help="Override the critical concentration from the config")
+    parser.add_argument("--adjust", default=None,
+                        choices=["holm", "bonferroni", "bh", "none"],
+                        help="Multiple-comparison adjustment (default: from config)")
     args = parser.parse_args()
 
     try:
-        if args.critical_concentration <= 0:
-            raise ValueError("Critical concentration must be positive")
-        rows = read_measurements(args.input)
+        config = load_config(args.config)
+        critical = args.critical_concentration or config.critical_concentration
+        adjust = args.adjust or str(config.get("phenotype", "posthoc_adjustment",
+                                               default="holm"))
+        if critical <= 0:
+            raise ValidationError("Critical concentration must be positive")
+
+        _, records = read_mic(args.input)
         args.outdir.mkdir(parents=True, exist_ok=True)
-        groups = {
-            group: [mic for _, row_group, mic in rows if row_group == group]
-            for group in GROUP_ORDER
+
+        order = [g for g in config.group_order
+                 if any(r.group == g for r in records)]
+        grouped = {g: [r.mic for r in records if r.group == g] for g in order}
+
+        print(f"Read {len(records)} isolates from {args.input.name}")
+        print(f"Critical concentration: {critical:g} ug/mL\n")
+
+        summary_rows = []
+        print(f"  {'group':<8}{'n':>4}{'median':>9}{'IQR':>18}{'range':>16}"
+              f"{'>= CC':>10}")
+        for group in order:
+            values = grouped[group]
+            above = [v for v in values if v >= critical]
+            q1, q3 = quantile(values, 0.25), quantile(values, 0.75)
+            summary_rows.append(
+                {
+                    "group": group,
+                    "n": len(values),
+                    "median_mic_ug_ml": round(statistics.median(values), 4),
+                    "q1_mic_ug_ml": round(q1, 4),
+                    "q3_mic_ug_ml": round(q3, 4),
+                    "min_mic_ug_ml": min(values),
+                    "max_mic_ug_ml": max(values),
+                    "geometric_mean_ug_ml": round(
+                        statistics.geometric_mean(values), 4
+                    ),
+                    "n_at_or_above_cc": len(above),
+                    "percent_at_or_above_cc": round(100 * len(above) / len(values), 1),
+                    "critical_concentration_ug_ml": critical,
+                }
+            )
+            print(
+                f"  {group:<8}{len(values):>4}"
+                f"{statistics.median(values):>9.3g}"
+                f"{f'{q1:.3g}-{q3:.3g}':>18}"
+                f"{f'{min(values):.3g}-{max(values):.3g}':>16}"
+                f"{f'{len(above)}/{len(values)}':>10}"
+            )
+        write_rows(args.outdir / "mic_summary.csv", summary_rows)
+
+        stats_payload: dict = {
+            "critical_concentration_ug_ml": critical,
+            "group_order": order,
+            "adjustment": adjust,
+            "groups": {g: grouped[g] for g in order},
         }
-        summary_path = args.outdir / "mic_summary.csv"
-        with summary_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["group", "n", "median_mic_ug_ml", "min_mic_ug_ml", "max_mic_ug_ml"])
-            for group in GROUP_ORDER:
-                values = groups[group]
-                if values:
-                    writer.writerow(
-                        [
-                            group,
-                            len(values),
-                            statistics.median(values),
-                            min(values),
-                            max(values),
-                        ]
-                    )
 
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        testable = {g: v for g, v in grouped.items() if len(v) >= 2}
+        if len(testable) < 2:
+            print(
+                "\nFewer than two groups have at least two measurements; "
+                "no hypothesis test was run. Descriptive statistics only."
+            )
+            stats_payload["omnibus"] = None
+            stats_payload["posthoc"] = []
+        else:
+            if len(testable) < len(order):
+                skipped = sorted(set(order) - set(testable))
+                print(f"\n  note: groups excluded from testing (n<2): {skipped}")
+            omnibus = kruskal_wallis(testable)
+            print(f"\n{omnibus.describe()}")
+            stats_payload["omnibus"] = omnibus.as_dict()
 
-        populated = [(group, groups[group]) for group in GROUP_ORDER if groups[group]]
-        figure, axis = plt.subplots(figsize=(7, 5))
-        axis.boxplot([values for _, values in populated], showfliers=False)
-        axis.set_xticks(range(1, len(populated) + 1))
-        axis.set_xticklabels([group for group, _ in populated])
-        for position, (group, values) in enumerate(populated, start=1):
-            jitter = [position + ((index % 7) - 3) * 0.035 for index in range(len(values))]
-            axis.scatter(jitter, values, s=28, alpha=0.8, label=group)
-        axis.axhline(args.critical_concentration, color="firebrick", linestyle="--")
-        axis.set_yscale("log", base=2)
-        axis.set_ylabel("Rifampicin MIC (µg/mL)")
-        axis.set_xlabel("rpoB group")
-        axis.set_title("Rifampicin MIC by mutation group")
-        axis.text(
-            0.99,
-            args.critical_concentration,
-            f"  Reference: {args.critical_concentration:g} µg/mL",
-            color="firebrick",
-            va="bottom",
-            ha="right",
-            transform=axis.get_yaxis_transform(),
+            posthoc = dunn_test(
+                testable, method=adjust,
+                order=[g for g in order if g in testable],
+            )
+            print(f"\nDunn's post-hoc test ({adjust}-adjusted):")
+            for result in posthoc:
+                print(
+                    f"  {result.group_a:>6} vs {result.group_b:<6} "
+                    f"z = {result.z:+6.2f}   raw {format_p(result.pvalue_raw)}   "
+                    f"adjusted {format_p(result.pvalue_adjusted)}   "
+                    f"Cliff's d = {result.cliffs_delta:+.2f}"
+                )
+            stats_payload["posthoc"] = [r.as_dict() for r in posthoc]
+
+            if omnibus.pvalue >= 0.05:
+                print(
+                    "\n  The omnibus test is not significant; post-hoc "
+                    "comparisons are reported for completeness only and "
+                    "should not be interpreted as group differences."
+                )
+
+        (args.outdir / "mic_stats.json").write_text(
+            json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8"
         )
-        figure.tight_layout()
-        figure.savefig(args.outdir / "rifampicin_mic_by_group.png", dpi=300)
-        plt.close(figure)
-        print(f"Saved {summary_path} and {args.outdir / 'rifampicin_mic_by_group.png'}")
-    except (OSError, ValueError) as error:
+        print(f"\nWrote {args.outdir / 'mic_summary.csv'} and "
+              f"{args.outdir / 'mic_stats.json'}")
+        print("Draw the figure with: python Scripts/Figures/fig02_mic_distribution.py "
+              f"--results {args.outdir}")
+
+    except (ValidationError, OSError, ValueError, KeyError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
-        return 2
-    except ImportError as error:
-        print(f"ERROR: matplotlib is required to create the MIC figure: {error}", file=sys.stderr)
         return 2
     return 0
 

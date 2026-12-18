@@ -1,92 +1,120 @@
 #!/usr/bin/env python3
-"""Validate and summarize sample-level WGS mutation metadata."""
+"""Validate and summarise sample-level WGS mutation metadata.
+
+    python Scripts/Genomics/summarize_samples.py \
+        --input data/example/sample_metadata.csv --outdir results/genomics
+
+Writes sample_summary.csv (counts per dimension) and sample_crosstab.csv
+(mutation against each other recorded dimension), which is what the
+manuscript's descriptive tables need.
+
+This summarises an already-called dataset.  It does not call variants from
+reads; the calls must come from a variant-calling pipeline (TB-Profiler,
+MTBseq or equivalent) and the caller and version belong in the methods.
+"""
+
+from __future__ import annotations
 
 import argparse
-import csv
 from collections import Counter
 from pathlib import Path
 import sys
 
-VALID_MUTATIONS = {"I491F", "V170F"}
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from rpoblib.tables import ValidationError, read_samples, write_rows  # noqa: E402
+
+# Dimensions summarised when the column is present.
+DIMENSIONS = (
+    "lineage", "sublineage", "country", "year", "year_of_collection",
+    "resistance_class", "drug_resistance_profile", "structural_model",
+)
 
 
-def load_samples(path):
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        if not reader.fieldnames or not {"sample_id", "mutation"} <= set(reader.fieldnames):
-            raise ValueError("Input CSV must contain sample_id and mutation columns")
-        rows = list(reader)
-
-    seen = set()
-    for row_number, row in enumerate(rows, start=2):
-        sample_id = (row.get("sample_id") or "").strip()
-        mutation = (row.get("mutation") or "").strip()
-        if not sample_id:
-            raise ValueError(f"Missing sample_id on CSV row {row_number}")
-        if sample_id in seen:
-            raise ValueError(f"Duplicate sample_id {sample_id!r}")
-        if mutation not in VALID_MUTATIONS:
-            raise ValueError(
-                f"Unsupported mutation {mutation!r} on CSV row {row_number}; "
-                f"expected one of {', '.join(sorted(VALID_MUTATIONS))}"
-            )
-        row["sample_id"] = sample_id
-        row["mutation"] = mutation
-        seen.add(sample_id)
-    if not rows:
-        raise ValueError("Input CSV contains no sample records")
-    return reader.fieldnames, rows
-
-
-def write_summary(path, rows, fieldnames):
-    dimensions = [
-        name
-        for name in ("mutation", "lineage", "sublineage", "resistance_class", "structural_model")
-        if name in fieldnames and name != "mutation"
-    ]
-    output_fields = ["dimension", "category", "n_samples"]
-    counts = Counter()
-    for row in rows:
-        counts[("mutation", row["mutation"])] += 1
-        for dimension in dimensions:
-            category = (row.get(dimension) or "").strip() or "Not reported"
-            counts[(dimension, category)] += 1
-
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=output_fields)
-        writer.writeheader()
-        for (dimension, category), count in sorted(counts.items()):
-            writer.writerow(
-                {"dimension": dimension, "category": category, "n_samples": count}
-            )
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="Sample-level metadata CSV")
-    parser.add_argument("--outdir", type=Path, required=True, help="Output directory")
-    parser.add_argument(
-        "--check-publication-counts",
-        action="store_true",
-        help="Require 16 I491F and 6 V170F records as reported in the supplement",
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--outdir", type=Path, required=True)
+    parser.add_argument("--expect", default=None,
+                        help="Assert counts, e.g. 'I491F=16,V170F=6'")
     args = parser.parse_args()
 
     try:
-        fieldnames, rows = load_samples(args.input)
-        counts = Counter(row["mutation"] for row in rows)
-        if args.check_publication_counts and counts != Counter({"I491F": 16, "V170F": 6}):
-            raise ValueError(
-                "Publication count check failed: expected 16 I491F and 6 V170F; "
-                f"observed I491F={counts['I491F']}, V170F={counts['V170F']}"
-            )
+        fieldnames, records = read_samples(args.input)
         args.outdir.mkdir(parents=True, exist_ok=True)
-        write_summary(args.outdir / "sample_summary.csv", rows, fieldnames)
-        print(
-            f"Validated {len(rows)} unique samples "
-            f"(I491F={counts['I491F']}, V170F={counts['V170F']})"
-        )
-    except (OSError, ValueError) as error:
+
+        counts = Counter(r.mutation for r in records)
+        print(f"Validated {len(records)} unique samples from {args.input.name}")
+        for mutation, count in sorted(counts.items()):
+            print(f"  {mutation:<8}{count:>4}")
+
+        if args.expect:
+            expected = Counter()
+            for item in args.expect.split(","):
+                key, _, value = item.partition("=")
+                if not value.strip().isdigit():
+                    raise ValidationError(
+                        f"--expect entry {item!r} must look like MUTATION=COUNT"
+                    )
+                expected[key.strip()] = int(value)
+            if counts != expected:
+                raise ValidationError(
+                    f"Count check failed. Expected {dict(expected)}, "
+                    f"observed {dict(counts)}."
+                )
+            print(f"  count check passed: {dict(expected)}")
+
+        present = [d for d in DIMENSIONS if d in fieldnames]
+
+        summary_rows = [
+            {"dimension": "mutation", "category": mutation, "n_samples": count,
+             "percent": round(100 * count / len(records), 1)}
+            for mutation, count in sorted(counts.items())
+        ]
+        for dimension in present:
+            tally = Counter(
+                (r.extra.get(dimension) or "").strip() or "Not reported"
+                for r in records
+            )
+            for category, count in sorted(tally.items()):
+                summary_rows.append(
+                    {
+                        "dimension": dimension,
+                        "category": category,
+                        "n_samples": count,
+                        "percent": round(100 * count / len(records), 1),
+                    }
+                )
+        write_rows(args.outdir / "sample_summary.csv", summary_rows)
+
+        crosstab_rows = []
+        for dimension in present:
+            categories = sorted(
+                {(r.extra.get(dimension) or "").strip() or "Not reported"
+                 for r in records}
+            )
+            for category in categories:
+                row = {"dimension": dimension, "category": category}
+                for mutation in sorted(counts):
+                    row[mutation] = sum(
+                        1 for r in records
+                        if r.mutation == mutation
+                        and ((r.extra.get(dimension) or "").strip() or "Not reported")
+                        == category
+                    )
+                row["total"] = sum(row[m] for m in counts)
+                crosstab_rows.append(row)
+        if crosstab_rows:
+            write_rows(args.outdir / "sample_crosstab.csv", crosstab_rows)
+            print(f"\n  cross-tabulated against: {', '.join(present)}")
+        else:
+            print("\n  no optional metadata columns present; crosstab skipped")
+
+        print(f"\nWrote summaries to {args.outdir}")
+
+    except (ValidationError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
     return 0

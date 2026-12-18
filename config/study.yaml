@@ -1,0 +1,70 @@
+# Single source of truth for the rpoB I491F / V170F study.
+#
+# Every script reads its structural constants from here so that a correction
+# made once propagates everywhere. Values that were measured rather than
+# assumed carry a note saying how they were established.
+
+reference:
+  # UniProt P9WGY9 (RPOB_MYCTU, Rv0667). 1178 aa.
+  uniprot_accession: P9WGY9
+  fasta: data/reference/P9WGY9.fasta
+  # reference position = literature position + offset
+  # Verified against the literature landmarks L430 S431 Q432 M434 D435 S441
+  # H445 S450 L452, all of which match at +6 and at no other offset.
+  literature_offset: 6
+
+structure:
+  pdb_id: 5UHB
+  # M. tuberculosis RNAP holoenzyme + rifampicin, 3.8 A.
+  path: data/reference/5UHB.cif
+  # Leave `chain: auto` to detect rpoB by sequence identity to the reference.
+  # Do NOT select by chain size: in 5UHB the largest chain is rpoC (D, 1268
+  # residues), not rpoB (C, 1127). Selecting the largest chain is the error
+  # that produced the original 81 A / 39 A mutation-to-ligand distances.
+  chain: auto
+  # Rifampicin is component RFP. Never select "all HETATM": 5UHB also contains
+  # two ZN and one MG, which shift the ligand centroid.
+  ligand_resname: RFP
+
+mutations:
+  # Positions are in literature (Mtb rpoB ORF) numbering throughout.
+  # In 5UHB these resolve to author positions C:176 and C:497.
+  - label: V170F
+    position: 170
+    wild_type: V
+    mutant: F
+  - label: I491F
+    position: 491
+    wild_type: I
+    mutant: F
+
+regions:
+  # Rifampicin resistance-determining region, literature numbering.
+  # Resolves to 5UHB author positions C:432-458.
+  rrdr:
+    start: 426
+    end: 452
+
+docking:
+  # Box is derived from the crystallographic rifampicin pose by default, so it
+  # is reproducible from the structure rather than being an unexplained set of
+  # coordinates. Override only with values you can document.
+  box_from_ligand: true
+  box_padding: 8.0
+  exhaustiveness: 32
+  num_modes: 9
+  seed: 20260101
+  # Redocking the crystallographic ligand into the WT receptor must recover
+  # the deposited pose below this RMSD, or the box/preparation is wrong.
+  redock_rmsd_threshold: 2.0
+
+phenotype:
+  # WHO 2023/2024 critical concentration for rifampicin in MGIT 960.
+  critical_concentration_ug_ml: 1.0
+  group_order: [WT, I491F, V170F]
+  posthoc_adjustment: holm
+
+genomics:
+  ena_project: PRJEB83872
+  # The ENA project returns every run deposited, not only the mutation-positive
+  # isolates. Join to the sample metadata before any downstream use.

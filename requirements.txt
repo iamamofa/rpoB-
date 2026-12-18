@@ -1,0 +1,8 @@
+# Minimal install for the analysis and figure scripts.
+# PyMOL, Open Babel and AutoDock Vina are not pip-installable here;
+# use packages.yml (conda) for model building and docking.
+numpy>=1.24
+matplotlib>=3.7
+# Optional but recommended:
+scipy>=1.11
+PyYAML>=6.0
